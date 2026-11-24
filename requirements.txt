@@ -1,0 +1,6 @@
+# torch is preinstalled on Kaggle GPU images
+mujoco
+dm_control
+rliable
+pandas
+matplotlib
