@@ -37,3 +37,28 @@ class ReplayBuffer:
             "action": np.stack(act).swapaxes(0, 1),
             "reward": np.stack(rew).swapaxes(0, 1),
         }
+
+
+# ---- compressed storage of the buffer inside ckpt.pt (raw uint8 frames are ~1.5 GB at 250k steps) ----
+def pack_episodes(episodes, level=1):
+    """Episodes -> same dicts with obs replaced by zlib bytes (lossless; DMC frames compress well)."""
+    import zlib
+    out = []
+    for e in episodes:
+        if "obs_z" in e:
+            out.append(e); continue
+        out.append({"obs_z": zlib.compress(np.ascontiguousarray(e["obs"]).tobytes(), level),
+                    "obs_shape": e["obs"].shape, "action": e["action"], "reward": e["reward"]})
+    return out
+
+
+def unpack_episodes(episodes):
+    """Inverse of pack_episodes; plain episodes pass through (old uncompressed checkpoints)."""
+    import zlib
+    out = []
+    for e in episodes:
+        if "obs_z" not in e:
+            out.append(e); continue
+        obs = np.frombuffer(zlib.decompress(e["obs_z"]), np.uint8).reshape(e["obs_shape"]).copy()
+        out.append({"obs": obs, "action": e["action"], "reward": e["reward"]})
+    return out

@@ -10,13 +10,14 @@ if sys.platform.startswith("linux"):
 import numpy as np
 from dm_control import suite
 
-# PlaNet paper action repeats (verify against the paper's appendix).
+# Dreamer (V1-V3) uses action repeat 2 on every DMC task. PlaNet's per-task values were
+# cartpole 8, reacher 4, cheetah 4, finger 2, cup 4, walker 2 (pass --action-repeat to use them).
 ACTION_REPEAT = {
-    "cartpole-swingup": 8,
-    "reacher-easy": 4,
-    "cheetah-run": 4,
+    "cartpole-swingup": 2,
+    "reacher-easy": 2,
+    "cheetah-run": 2,
     "finger-spin": 2,
-    "cup-catch": 4,
+    "cup-catch": 2,
     "walker-walk": 2,
 }
 

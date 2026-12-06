@@ -1,0 +1,314 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=1.8cm,top=1.5cm,bottom=1.6cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\newcolumntype{P}[1]{>{\raggedright\arraybackslash}p{#1}}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+\usepackage{caption}
+\captionsetup{font=small,labelfont=bf,skip=3pt}
+\setlist{nosep,leftmargin=1.3em}
+\setlength{\parskip}{3pt}
+\setlength{\parindent}{0pt}
+\usepackage{needspace}
+\usepackage{titlesec}
+\titlespacing*{\section}{0pt}{8pt}{3pt}
+\titleformat{\section}{\large\bfseries\color[HTML]{1F4E79}}{\thesection.}{0.5em}{}
+\titlespacing*{\subsection}{0pt}{5pt}{2pt}
+\titleformat{\subsection}{\normalsize\bfseries\color[HTML]{1F4E79}}{\thesubsection}{0.5em}{}
+
+\begin{document}
+
+\begin{center}
+{\Large\bfseries Project Report: Dreamer World Model, iCEM Planning and a Graded Planning Gate}\\[3pt]
+CSE465.4 \quad\textbar\quad 5 December 2026\\[1pt]
+Sarker Sadman Saalim (ID: 2232843642) \quad\textperiodcentered\quad Md.\ Azmine Amin Mormo (ID: 2312318042)
+\end{center}
+
+\section{Summary}
+Since the progress report (25 November) we rebuilt the three main parts of the system. The PlaNet
+model~\cite{planet} is replaced by a Dreamer agent (DreamerV3-style world model and actor-critic with DreamerV2
+discrete latents~\cite{dreamerv2,dreamerv3}), the cross-entropy method (CEM) planner by iCEM~\cite{icem}, and the
+binary planning gate by a graded rating gate that scores every planning budget. We then ran the full pipeline once on
+Kaggle (2$\times$T4, one seed per task, 6.5\,h of training each).
+
+\begin{itemize}
+  \item \textbf{The agent works.} On cartpole-swingup the evaluation return rises steadily to 508 (actor) and 568
+        (iCEM planner) after 217k environment steps, still improving when training stopped. Reacher-easy learns but
+        is unstable: single evaluation episodes return anywhere between 0 and 1000.
+  \item \textbf{Planning helps.} On cartpole, iCEM with 6 iterations beats the Dreamer actor alone by +47 return
+        (95\% CI [+20, +74], 6 paired episodes).
+  \item \textbf{The gate does not work yet.} The measured value of one extra planning step is tiny and close to the
+        noise level, and no gate, ours or a baseline, predicts it better than chance.
+\end{itemize}
+
+\section{Changes since the previous version}
+\small
+\begin{tabular}{@{}P{2.3cm}P{3.9cm}P{6.3cm}P{3.6cm}@{}}
+  \toprule
+  Component & Previous version & Current version & Reference\\
+  \midrule
+  World model &
+    PlaNet: Gaussian RSSM, no policy; every action came from the planner. &
+    DreamerV3-style world model with DreamerV2 discrete latents, plus a DreamerV3 actor-critic. Small (``S'') size,
+    which fits a T4. & Hafner et al.~\cite{dreamerv2,dreamerv3}\\
+  Planner &
+    CEM: white noise, fresh start at every step, 10 iterations $\times$ 1000 samples. &
+    iCEM: colored noise along the horizon, shrinking population, elites kept between iterations and shifted between
+    time steps, momentum, best-seen action executed. & Pinneri et al., CoRL 2020~\cite{icem}\\
+  Planning gate &
+    Binary exit: stop at 2 or continue to 10 iterations, trained on a yes/no label. &
+    Graded rating: predicts the value of computation for \emph{every} budget and picks the best one with a single
+    price per iteration $\lambda$ (Section~\ref{sec:gate}). Binary gates kept as baselines. & Our design\\
+  \bottomrule
+\end{tabular}
+\normalsize
+
+\section{What we implemented}
+
+\subsection{World model (DreamerV3 style)}
+A recurrent state-space model with a GRU (512 units) and a stochastic state of 32 categorical variables with 32
+classes each, sampled with straight-through gradients (DreamerV2). Following DreamerV3, every categorical is mixed with
+1\% uniform probability, all layers use LayerNorm and SiLU, and rewards are predicted with a symlog two-hot head
+(255 bins). The KL term is split into a dynamics loss and a representation loss with free bits:
+\[
+\mathcal{L} = \mathcal{L}_{\text{image}} + \mathcal{L}_{\text{reward}}
+ + 1.0\cdot\max\!\big(1,\ \mathrm{KL}[\mathrm{sg}(q)\,\|\,p]\big)
+ + 0.1\cdot\max\!\big(1,\ \mathrm{KL}[q\,\|\,\mathrm{sg}(p)]\big),
+\]
+where $q$ is the posterior, $p$ the prior and $\mathrm{sg}$ the stop-gradient. There is no continue predictor,
+because DeepMind Control episodes have no terminal states.
+
+\subsection{Actor-critic (DreamerV3)}
+The actor and critic learn from 15-step imagined rollouts (discount 0.997, $\lambda=0.95$). The critic is a two-hot
+head regularised towards a slow EMA copy. Returns are divided by $\max(1, S)$, where $S$ is an EMA of the
+5th--95th percentile range. One documented deviation: the actor is trained by backpropagating through the learned
+dynamics, DreamerV2's choice for continuous control, instead of DreamerV3's REINFORCE estimator, because dynamics
+gradients learn faster at small step budgets. Data is collected with the actor, at DreamerV3's replay ratio of 256.
+
+\subsection{iCEM planner}
+iCEM~\cite{icem} replaces standard CEM, which throws away its fitted distribution and all elite samples after every
+step and samples independent (white) noise along the horizon, giving jerky action sequences. Our planner
+implements the iCEM algorithm with the paper's defaults: colored noise with power spectrum $\propto 1/f^{\beta}$
+($\beta=0.25$ for cartpole and $2.5$ for reacher, as in the paper), population decay
+$N_i=\max(N\gamma^{-i},2K)$ with $N=270$, $K=10$, $\gamma=1.25$, 30\% of elites kept between iterations and shifted
+to the next step, momentum $\alpha=0.1$, and the first action of the best sequence seen is executed. Two
+additions for the Dreamer agent: plans are scored with the critic's value at the horizon, and 16 actor rollouts join
+every iteration's candidates (as in TD-MPC~\cite{tdmpc}). Budget 0 means acting with the actor alone.
+
+\subsection{Graded rating gate}\label{sec:gate}
+At each step the planner runs $k_0=1$ iteration. Then the gate chooses the budget $k\in\{1,2,4,6\}$ for that step.
+For training labels we save the full simulator state and the agent's belief, replan the step with every budget
+$k\in\{0,1,2,4,6\}$ (3 planner seeds each), continue 30 decisions with the default planner, and record the return
+$R_k$. The value of computation is $\mathrm{VOC}_k = R_k - R_{k_0}$. A ridge regression per budget predicts
+$\widehat{\mathrm{VOC}}_k$ from 9 features, and the gate picks
+\[
+k^{*} = \arg\max_k\ \widehat{\mathrm{VOC}}_k - \lambda\,(k - k_0).
+\]
+$\lambda$ is a single price of computation shared by all states, and sweeping it traces the whole
+return-versus-compute curve. The features are the RSSM's uncertainty (prior--posterior KL, spread of imagined returns
+over 16 sampled futures, prior entropy), planner statistics (as in the closest related work~\cite{scr}), and context
+(predicted return, critic value, time in the episode). Baselines are the binary-exit gates of the old design
+(rule-based and logistic) and a Mahalanobis out-of-distribution score.
+
+\subsection{Testing}
+A CPU test suite checks the two-hot encoding, the colored noise, a full training step, iCEM with every gate, and that
+the agent's snapshot and restore are deterministic. The simulator save/restore test passes on three tasks. All tests
+also passed on the Kaggle GPU before the run.
+
+\section{Results (one seed per task)}
+\textbf{Setup.} cartpole-swingup and reacher-easy from 64$\times$64 pixels, action repeat 2, one Kaggle session
+(2$\times$T4): 6.5\,h of training per task in parallel, then 2\,h of counterfactual labelling (93 and 92 states), then
+online evaluation on 6 paired episodes per method.
+
+\begin{figure}[tb]
+  \centering
+  \includegraphics[width=0.44\linewidth]{fig/curve_cartpole.png}\hspace{0.04\linewidth}
+  \includegraphics[width=0.44\linewidth]{fig/curve_reacher.png}
+  \caption{Learning curves. Orange: Dreamer actor; green: iCEM planner on the same world model (one evaluation
+  episode per point); dashed: random actions. Cartpole (left) improves steadily; reacher (right) learns but swings
+  between failure and near-perfect episodes.}
+  \label{fig:curves}
+\end{figure}
+
+\begin{figure}[tb]
+  \centering
+  \includegraphics[width=0.88\linewidth]{fig/predictions_cartpole.png}
+  \caption{Cartpole, final model. Top: real frames. Bottom: the model's prediction after seeing 5 frames, using the
+  actions alone. The swing-up is predicted correctly for more than 20 steps.}
+  \label{fig:pred}
+\end{figure}
+
+\needspace{16\baselineskip}
+\subsection{Comparison with the previous run}
+The previous run is the PlaNet demo reported in the progress report (24 November, cartpole-swingup only, 2 seeds).
+Both ran on Kaggle 2$\times$T4.
+
+\vspace{2pt}
+\small
+\begin{tabular}{@{}P{4.4cm}P{5.0cm}P{6.9cm}@{}}
+  \toprule
+  & Previous run: PlaNet + CEM & This run: Dreamer + iCEM\\
+  \midrule
+  \multicolumn{3}{@{}l}{\emph{Setup}}\\
+  World model & Gaussian RSSM (GRU 200, 30-dim latent) & DreamerV3 style (GRU 512, 32$\times$32 discrete latents)\\
+  Acting during training & CEM planner + noise & DreamerV3 actor\\
+  Planner & CEM, 10 iterations $\times$ 1000 samples & iCEM, 6 iterations, 270 samples decaying to 88\\
+  Gate & Binary: 2 or 10 iterations & Graded rating over 1, 2, 4, 6 iterations (binary kept as baseline)\\
+  Tasks and seeds & Cartpole, seeds 0 and 1 & Cartpole and reacher, seed 0\\
+  Action repeat & 8 & 2\\
+  Training time & 1.5\,h & 6.5\,h\\
+  Environment steps & 60k (60 episodes) & 217k cartpole, 210k reacher\\
+  \midrule
+  \multicolumn{3}{@{}l}{\emph{Cartpole results}}\\
+  Best evaluation return & 189 (seed 0), 413 (seed 1) & \textbf{508} (actor), \textbf{568} (iCEM)\\
+  Last evaluation return & 85 (seed 0), 362 (seed 1) & 508 (actor), 568 (iCEM)\\
+  Return at 60k steps & 85 (seed 0), 362 (seed 1) & 205 (actor), 211 (iCEM)\\
+  Seeds that learned & 1 of 2 & 1 of 1 (and reacher learned, unstably)\\
+  Open-loop prediction & Correct for about 10 steps, then fades & Correct for more than 20 steps\\
+  Planning time per step & 78\,ms (CEM) & 141\,ms (iCEM, 6 iterations); 3\,ms with the actor alone\\
+  Planning vs.\ no planning & Not measured & iCEM +47 over the actor (CI [+20, +74])\\
+  \midrule
+  \multicolumn{3}{@{}l}{\emph{Gate study (cartpole)}}\\
+  States with counterfactual labels & 60 (2 seeds, 2 budgets per state) & 93 (1 seed, 5 budgets $\times$ 3 planner seeds)\\
+  Gain in top 30\% of states & 90\% & 95\% (not evidence of heterogeneity, see Section~\ref{sec:gatestudy})\\
+  Gate prediction quality & AUROC 0.34--0.54 (chance) & AUROC 0.34--0.67, Spearman $\le$ 0.09 (chance)\\
+  Online gate test & -- & Rule gate matches Fixed-6 with 34\% fewer iterations; rating gates lose $\sim$25 return\\
+  \bottomrule
+\end{tabular}
+\normalsize
+
+\vspace{3pt}
+\textbf{What changed.} The new agent learns reliably and reaches higher returns, its world model predicts much
+further ahead, and planning now measurably adds return over the policy. Three caveats: this run used 3.5 times more
+data, and at 60k steps it was not ahead of the previous run's better seed, so we do not claim faster learning; random
+returns are not comparable across runs because the action repeat changed (8 vs.\ 2); and iCEM is slower per step than
+the old CEM despite far fewer samples, because the world model is larger and the horizon is longer (15 vs.\ 12). The
+gate question remains unresolved in both runs.
+
+\subsection{The agent}
+\begin{minipage}[t]{0.50\linewidth}
+\vspace{0pt}\small
+\begin{tabular}{@{}lrr@{}}
+  \toprule
+  & Cartpole & Reacher\\
+  \midrule
+  Environment steps & 217k & 210k\\
+  Gradient updates & 26{,}500 & 25{,}625\\
+  Time per update (T4) & 656\,ms & 699\,ms\\
+  Random-action return & 55 & 56\\
+  Last eval, actor & 508 & 833\\
+  Last eval, iCEM & 568 & 322\\
+  Online test, actor (6 ep.) & 495 & 613\\
+  Online test, iCEM 6 it.\ (6 ep.) & 541 & 626\\
+  \bottomrule
+\end{tabular}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.47\linewidth}
+\vspace{0pt}
+Training was stopped by the 6.5\,h time limit, not by convergence: both curves are still rising
+(Figure~\ref{fig:curves}). Updates are slow (656\,ms on a T4 in fp32), which limited training to about 26k updates.
+Reacher's single-episode evaluations jump between near 0 and near 1000, so its last-evaluation numbers are not
+reliable; the 6-episode online test is the better estimate.
+\end{minipage}
+
+\subsection{Gate study}\label{sec:gatestudy}
+\textbf{Value of computation is tiny.} Over 30 decisions the mean return is about 31 for every budget
+(cartpole: 30.9 with the actor alone, 31.1 for 1, 2, 4 and 6 iterations). Only 20\% (cartpole) and 10\% (reacher)
+of states gain more from 6 iterations than the noise between planner seeds. Even an oracle that knew the true
+value of every budget would gain only about 1\% over Fixed-6 (31.43 vs.\ 31.07 on cartpole, 32.10 vs.\ 31.74 on
+reacher; Figure~\ref{fig:pareto}). The gain concentration (top 30\% of states hold 95\% of the positive gain on
+cartpole) is therefore not evidence of heterogeneity: noisy differences that are clipped at zero concentrate in the
+same way.
+
+\textbf{Gates predict at chance level.} Spearman correlation between the predicted and true value of 6 iterations:
+0.06 (all features), 0.00 (RSSM features), 0.09 (planner features) on cartpole; 0.09, 0.05 and $-0.05$ on reacher.
+Binary AUROC ranges from 0.23 to 0.67; the best single signal is the Mahalanobis score (0.67 and 0.62). On cartpole,
+the RSSM-feature logistic gate is significantly \emph{worse} than the planner-feature gate (AUROC difference CI
+[$-0.41$, $-0.02$]).
+
+\begin{figure}[tb]
+  \centering
+  \includegraphics[width=0.34\linewidth]{fig/pareto_cartpole.png}
+  \caption{Cartpole, offline return vs.\ compute at the gated step (93 states). Black: fixed budgets; red dashed:
+  oracle using the true rating; coloured: rating gates (solid) and binary gates (dotted). All gates lie on or below
+  the fixed-budget line, and the total range is only about 0.4 return.}
+  \label{fig:pareto}
+\end{figure}
+
+\begin{table}[tb]
+\centering
+\caption{Online test: 6 paired episodes per method, with the same initial states for every method. Iter.\ = mean
+iCEM iterations per step; ms = planning time per step on a T4; $\Delta$ = paired difference to Fixed-6 with a 95\%
+bootstrap confidence interval.}
+\label{tab:online}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrrlrrl@{}}
+  \toprule
+  & \multicolumn{3}{c}{Cartpole} & \multicolumn{3}{c}{Reacher}\\
+  \cmidrule(lr){2-4}\cmidrule(l){5-7}
+  Method & Iter. & ms & Return ($\Delta$ vs.\ Fixed-6 [95\% CI]) & Iter. & ms & Return ($\Delta$ vs.\ Fixed-6 [95\% CI])\\
+  \midrule
+  Actor only (Fixed-0) & 0 & 3 & 495 \ ($-47$ [$-74$, $-20$]) & 0 & 3 & 613 \ ($-13$ [$-92$, $+41$])\\
+  Fixed-1 & 1 & 48 & 523 \ ($-18$ [$-44$, $+9$]) & 1 & 49 & 654 \ ($+28$ [$-2$, $+65$])\\
+  Fixed-2 & 2 & 66 & 523 \ ($-18$ [$-47$, $+14$]) & 2 & 69 & 616 \ ($-9$ [$-24$, $+2$])\\
+  Fixed-4 & 4 & 102 & 511 \ ($-30$ [$-64$, $-1$]) & 4 & 106 & 637 \ ($+12$ [$+0$, $+25$])\\
+  Fixed-6 & 6 & 140 & 541 & 6 & 141 & 626\\
+  \midrule
+  Rule gate (binary) & 3.96 & 121 & 548 \ ($+6$ [$-9$, $+28$]) & 3.47 & 112 & 634 \ ($+8$ [$-8$, $+32$])\\
+  Logistic gate, all (binary) & 3.31 & 111 & 528 \ ($-13$ [$-54$, $+26$]) & 4.32 & 132 & 651 \ ($+25$ [$+3$, $+50$])\\
+  Rating gate, all features & 2.94 & 105 & 518 \ ($-23$ [$-57$, $+11$]) & 3.18 & 110 & 637 \ ($+11$ [$-9$, $+32$])\\
+  Rating gate, RSSM features & 2.90 & 105 & 516 \ ($-26$ [$-50$, $-5$]) & 2.59 & 98 & 640 \ ($+14$ [$-6$, $+37$])\\
+  Rating gate, planner features & 2.85 & 106 & 516 \ ($-26$ [$-46$, $-6$]) & 1.73 & 81 & 640 \ ($+15$ [$-10$, $+50$])\\
+  \bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Online test (Table~\ref{tab:online}).} On cartpole, planning clearly beats the actor alone, and the rule gate matches Fixed-6 with about 4 instead of 6
+iterations (13\% less time per step). The rating gates halve the iterations but lose about 25 return. On reacher no
+method differs reliably from the others: one episode returns 0 for every method and another about 150, so 6 episodes
+are too few. Fixed-1 scores as well as Fixed-6 there, which suggests extra iterations do not help on this task.
+
+\section{Discussion}
+The rebuilt system gives a working agent: the Dreamer world model learns from pixels, iCEM plans in it, and planning
+adds return over the actor. The gating question, however, is not yet answerable with our labels. We think
+the reason is how a label is measured: changing the budget for a \emph{single} step and then planning normally for 29
+more steps barely changes the return, because iCEM is warm-started from the previous step and always includes the
+actor's proposals, so even one iteration already gives a good action. The prediction problem is then mostly noise,
+which explains the chance-level gates, rating and binary alike.
+
+\section{Next steps}
+\begin{enumerate}
+  \item \textbf{Gate over blocks of steps.} Let the gate choose the budget for the next 10 or so decisions and label
+        it by replaying the whole block with that budget, so that each label measures an effect larger than the noise.
+  \item \textbf{Train longer} (resume both runs from their checkpoints to about 400--500k steps) and repeat the
+        counterfactual study at several training stages.
+  \item \textbf{More seeds and episodes:} 3 seeds per task, 20 or more paired evaluation episodes, seed-level
+        statistics with \texttt{rliable}.
+  \item \textbf{Faster training:} mixed precision (fp16) on the T4 should roughly double the number of updates per
+        session.
+  \item Deterministic-latent control model (no sampling) to test whether the stochastic latents carry the gate signal.
+\end{enumerate}
+
+\vspace{-8pt}
+{\footnotesize
+\begin{thebibliography}{9}\setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}
+\bibitem{dreamerv2} D.~Hafner, T.~Lillicrap, M.~Norouzi, J.~Ba, ``Mastering Atari with Discrete World Models,'' ICLR 2021,
+  arXiv:2010.02193.
+\bibitem{dreamerv3} D.~Hafner, J.~Pasukonis, J.~Ba, T.~Lillicrap, ``Mastering Diverse Domains through World Models,''
+  arXiv:2301.04104, 2023.
+\bibitem{icem} C.~Pinneri et al., ``Sample-efficient Cross-Entropy Method for Real-time Planning,'' CoRL 2020,
+  arXiv:2008.06389.
+\bibitem{tdmpc} N.~Hansen, X.~Wang, H.~Su, ``Temporal Difference Learning for Model Predictive Control,'' ICML 2022,
+  arXiv:2203.04955.
+\bibitem{scr} J.~Huang, ``When to Refine: Selective Search for Frozen Visual World Models,'' arXiv:2611.24470, 2026.
+\bibitem{planet} D.~Hafner et al., ``Learning Latent Dynamics for Planning from Pixels,'' ICML 2019.
+\end{thebibliography}}
+
+\end{document}

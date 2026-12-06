@@ -1,0 +1,151 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=1.8cm,top=1.5cm,bottom=1.6cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\newcolumntype{P}[1]{>{\raggedright\arraybackslash}p{#1}}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+\usepackage{caption}
+\captionsetup{font=small,labelfont=bf,skip=3pt}
+\setlist{nosep,leftmargin=1.3em}
+\setlength{\parskip}{3pt}
+\setlength{\parindent}{0pt}
+\usepackage{titlesec}
+\titlespacing*{\section}{0pt}{7pt}{3pt}
+\titleformat{\section}{\large\bfseries\color[HTML]{1F4E79}}{\thesection.}{0.5em}{}
+
+\begin{document}
+
+\begin{center}
+{\Large\bfseries Project Progress Report: Uncertainty-Gated Planning for Latent-Dynamics Agents}\\[3pt]
+CSE465.4 \quad\textbar\quad 25 November 2026\\[1pt]
+Sarker Sadman Saalim (ID: 2232843642) \quad\textperiodcentered\quad Md.\ Azmine Amin Mormo (ID: 2312318042)
+\end{center}
+
+\section{Project idea}
+We build a PlaNet agent~\cite{planet} and study how much planning it needs at each control step. PlaNet learns a
+latent world model (a recurrent state-space model, RSSM) from camera images. Before every action it searches for
+good action sequences inside that model with the cross-entropy method (CEM), always with the same fixed budget of
+10 iterations over 1000 candidate plans. Most steps are probably easy and need far less search; a few are hard.
+
+We propose a \textbf{gate} that decides, at each step, whether to stop after 2 CEM iterations or continue to 10. The
+gate reads the world model's own \emph{uncertainty}: the KL divergence between its prior and posterior latent states,
+and the spread of predicted returns over sampled imagined futures. To train and score the gate we measure exactly how
+much each extra iteration is worth: we save the full simulator state, replan that step with 1, 2, 4 or 10 iterations,
+and compare the returns that follow (the \emph{counterfactual value of computation}). We want to find out whether the
+benefit of extra search is concentrated in few states, whether the model's uncertainty identifies them, and how much
+computation the gate saves without losing return. Tasks: cartpole-swingup and reacher-easy (DeepMind Control, pixels).
+
+\section{Completed so far}
+\begin{itemize}
+  \item \textbf{Literature review:} 10 papers from 2026 on adaptive planning compute read and compared (Section~4).
+  \item \textbf{Implementation (PyTorch, private GitHub repository):} pixel environment wrapper with exact
+        saving and restoring of the simulator state; encoder, decoder, RSSM and reward model; CEM planner with a gate hook;
+        uncertainty features; rule-based and logistic gates; counterfactual labelling, gate analysis and online
+        evaluation scripts; training with checkpoint/resume for Kaggle's 12-hour sessions.
+  \item \textbf{Testing:} the save/restore determinism test passes on 3 tasks; the whole pipeline runs end to end;
+        two bugs found and fixed.
+  \item \textbf{Short demo run on Kaggle} (2$\times$T4, 1.5\,h, cartpole-swingup, 2 seeds, full PlaNet settings):
+\end{itemize}
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\linewidth]{fig/predictions.png}
+  \caption{Seed 1 after 60 episodes. Top: real frames. Bottom: the model's prediction after seeing only 5 frames,
+  using the actions alone. The swing-up is predicted correctly for about 10 steps; later frames fade as the model's
+  uncertainty grows, which is the signal our gate uses.}
+  \label{fig:pred}
+\end{figure}
+
+\vspace{-4pt}
+\begin{minipage}[t]{0.40\linewidth}
+  \vspace{0pt}\centering
+  \includegraphics[width=\linewidth]{fig/curve_s1.png}
+  \captionof{figure}{Learning curve, seed 1.}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.57\linewidth}
+  \vspace{4pt}\small
+  \begin{tabular}{@{}lrr@{}}
+    \toprule
+    Demo result & Seed 0 & Seed 1\\
+    \midrule
+    Episodes in 1.5\,h & 59 & 60\\
+    Random-action return & 111 & 173\\
+    Best evaluation return & 189 & 413\\
+    Last evaluation return & 85 & 362\\
+    Planning time per step (T4) & 78\,ms & 78\,ms\\
+    \bottomrule
+  \end{tabular}\\[5pt]
+  \textbf{Gate demo (60 states, 2 seeds):} the 30\% of states with the largest gain hold \textbf{90\%} of the
+  total benefit of 10 over 2 iterations, the pattern a gate needs. The gates cannot yet predict those states
+  (AUROC 0.34--0.54, chance level), as expected from 60 states and half-trained models.
+\end{minipage}
+
+\vspace{4pt}
+\textbf{What the demo shows.} The pipeline works on Kaggle GPUs and the agent learns from pixels: seed 1 doubles
+the random-action return within 60 episodes. Seed 0 has not learned yet; 1.5\,h is far shorter than the
+original paper's training, so full runs need about 8--10\,h each, which our checkpoint/resume handles.
+
+\section{Remaining work (implementation complete by 8 December)}
+\small
+\begin{tabular}{@{}P{2.6cm}P{14.1cm}@{}}
+  \toprule
+  Dates & Work\\
+  \midrule
+  25--26 Nov & Start full training: cartpole-swingup and reacher-easy, 3 seeds each, plus a deterministic-only model
+               (no stochastic latent, so no uncertainty signal) as a control\\
+  27--28 Nov & Check that the base agent reaches the PlaNet paper's returns; go/no-go point\\
+  29 Nov -- 1 Dec & Finish training; counterfactual measurements on saved models\\
+  2--5 Dec & Counterfactual data for all models (hundreds of states each); gate fitting; online test of gates
+               against fixed budgets on identical episodes\\
+  6--8 Dec & Re-runs and fixes; implementation complete\\
+  \bottomrule
+\end{tabular}
+\normalsize
+
+\section{Publication potential}
+\textbf{Yes, if the full results hold.} Reducing planning compute in world models is an active topic: at least five
+related preprints appeared between June and November 2026, so reviewers will see it as relevant. None does what we do:
+
+\vspace{2pt}
+\small
+\begin{tabular}{@{}P{3.6cm}P{6.0cm}P{6.8cm}@{}}
+  \toprule
+  Closest 2026 work & What it does & What we add\\
+  \midrule
+  Selective Search~\cite{scr} & Gate on CEM iterations from planner statistics & Model-uncertainty signal; exact
+      counterfactual labels (listed there as future work)\\
+  SufficientPlan~\cite{sufficient} & One fixed reduced budget per task & Budget chosen per step\\
+  AdaReP~\cite{adarep}, Fast-TD-MPC~\cite{fasttdmpc} & Decide per step whether to replan & Decide how much
+      to search\\
+  \bottomrule
+\end{tabular}
+\normalsize
+
+\vspace{3pt}
+All of these use frozen, pretrained models. Ours is an RSSM \emph{trained online}, gated by its \emph{own
+stochastic uncertainty}, and evaluated with \emph{exact counterfactual labels} from simulator state cloning.
+\textbf{Risks:} the field moves fast, so we re-check new preprints weekly and plan an early arXiv preprint; if the
+value of extra search turns out to be spread evenly over states, the work becomes a characterisation study of how
+much planning PlaNet needs; two tasks may be too few for a journal, so more tasks would be added after the course.
+\textbf{Target venues:} a workshop paper first, then a Q1 journal such as \emph{Neural Networks}, \emph{IEEE TNNLS}
+or \emph{Neurocomputing}.
+
+\vspace{-6pt}
+{\footnotesize
+\begin{thebibliography}{9}\setlength{\itemsep}{0pt}
+\bibitem{planet} D.~Hafner et al., ``Learning Latent Dynamics for Planning from Pixels,'' ICML 2019.
+\bibitem{scr} J.~Huang, ``When to Refine: Selective Search for Frozen Visual World Models,'' arXiv:2611.24470, 2026.
+\bibitem{sufficient} C.~Li et al., ``How Much Planning Is Enough? Reducing Search and Computation in World-Model
+  Planning,'' arXiv:2610.08350, 2026.
+\bibitem{adarep} Y.~Cheng et al., ``AdaReP: Adaptive Re-Planning under Model Mismatch for Neural World-Model
+  Predictive Control,'' ICANN 2026, arXiv:2606.23079.
+\bibitem{fasttdmpc} Y.~X.~Goh et al., ``Think Fast, Plan Selectively: Adaptive Deliberation for Efficient
+  Data-Driven MPC,'' arXiv:2609.32591, 2026.
+\end{thebibliography}}
+
+\end{document}

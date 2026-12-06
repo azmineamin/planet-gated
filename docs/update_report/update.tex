@@ -1,0 +1,135 @@
+\documentclass[10pt]{article}
+\usepackage[a4paper,margin=1.2cm,top=0.9cm,bottom=0.9cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{array}
+\newcolumntype{P}[1]{>{\raggedright\arraybackslash}p{#1}}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+\setlist{nosep,leftmargin=1.2em}
+\setlength{\parskip}{2pt}
+\setlength{\parindent}{0pt}
+\usepackage{titlesec}
+\titlespacing*{\section}{0pt}{3pt}{1pt}
+\titleformat{\section}{\normalsize\bfseries\color[HTML]{1F4E79}}{\thesection.}{0.4em}{}
+\pagestyle{empty}
+
+\begin{document}
+
+\begin{center}
+{\large\bfseries Technical Update: Adaptive Planning Compute for a Dreamer World Model with iCEM}\\[2pt]
+CSE465.4 \quad\textbar\quad 6 December 2026 \quad\textbar\quad
+Sarker Sadman Saalim (2232843642) \quad\textperiodcentered\quad Md.\ Azmine Amin Mormo (2312318042)
+\end{center}
+\small
+
+\section{Project overview}
+An agent learns a world model of DeepMind Control tasks (cartpole-swingup, reacher-easy) from 64$\times$64 pixels
+and plans in it. Planning is expensive, so we ask \emph{when extra planning computation is worth it}: a gate reads the
+agent's state and decides how many planner iterations to spend.
+
+\section{Methodology}
+\begin{itemize}
+  \item \textbf{V1} (progress report): PlaNet world model, CEM planner, binary gate (2 or 10 iterations).
+        \textbf{V2} (current): Dreamer agent (world model + actor-critic) with the iCEM planner on the same world
+        model. Budget $k$ = iCEM iterations; $k=0$ = the actor alone.
+  \item \textbf{Labels by exact counterfactuals:} we save the simulator state and the agent's belief, replay the
+        decision with every budget $k\in\{0,1,2,4,6\}$ (3 planner seeds, common random numbers), and record the return
+        $R_k$; the value of computation is $\mathrm{VOC}_k = R_k - R_{k_0}$.
+  \item \textbf{Graded rating gate:} ridge regressions predict $\widehat{\mathrm{VOC}}_k$ for every budget from 9
+        features (model uncertainty, planner statistics, context); the gate picks
+        $k^*=\arg\max_k \widehat{\mathrm{VOC}}_k-\lambda(k-k_0)$ with one price $\lambda$ per iteration. Binary
+        stop/continue gates are the baselines.
+\end{itemize}
+
+\section{Challenges faced}
+\textbf{Tiny per-step value of computation:} over 30 decisions every budget returns about 31; even an oracle gains
+only $\sim$1\% over always using 6 iterations, so per-step labels are mostly noise. \textbf{Bimodal reacher:} an
+episode either reaches the target ($\sim$900--1000) or misses ($\sim$0), so the mean of a few episodes swings by
+hundreds. \textbf{Compute:} 656\,ms per update on a T4 (fp32) within Kaggle's 12\,h limit allowed only $\sim$26k
+updates; checkpoints with the replay buffer are 1.6\,GB.
+
+\section{Models used}
+\textbf{World model} (DreamerV3 style): CNN encoder/decoder, GRU with 512 units, 32$\times$32 categorical latents
+(DreamerV2), symlog two-hot reward head, KL balancing with free bits. \textbf{Actor-critic} (DreamerV3): 15-step
+imagined rollouts, two-hot critic with a slow target, percentile return normalisation. \textbf{iCEM:} colored noise,
+shrinking population (270 samples, 10 elites), elite reuse, horizon 15, critic value at the horizon, 16 actor
+proposals per iteration. \textbf{Gates:} ridge regression (rating); logistic regression and a rule (binary baselines).
+
+\section{Training process}
+Kaggle 2$\times$T4, one task per GPU, seed 0. Replay ratio 256, batch 16 sequences $\times$ 64 steps, Adam (model
+lr $10^{-4}$, actor/critic $3\times10^{-5}$). 6.5\,h per task: 217k (cartpole) and 210k (reacher) environment steps,
+$\sim$26k updates, stopped by the time limit while still improving; then counterfactual labels for 93 states per task.
+
+\section{Evaluation metrics and results}
+Metrics: episode return (max 1000) on paired episodes (same initial states for every method); interquartile mean
+(IQM) with 95\% bootstrap CIs; Spearman correlation and AUROC for gate predictions; iterations and ms per step.
+
+\begin{minipage}[t]{0.47\linewidth}\vspace{0pt}
+\textbf{Version 1 vs.\ version 2 (cartpole-swingup)}\\[1pt]
+\footnotesize\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lll@{}}
+  \toprule
+  & V1: PlaNet + CEM & V2: Dreamer + iCEM\\
+  \midrule
+  Seeds & 2 & 1\\
+  Env.\ steps / time & 60k / 1.5\,h & 217k / 6.5\,h\\
+  Best eval.\ return & 189, 413 & \textbf{508} actor, \textbf{568} iCEM\\
+  Return at 60k steps & 85, 362 & 205, 211\\
+  Seeds that learned & 1 of 2 & 1 of 1\\
+  Open-loop prediction & $\sim$10 steps & $>$20 steps\\
+  Planning time / step & 78\,ms & 141\,ms\\
+  Planning vs.\ policy & not measured & +47 [+20, +74]\\
+  Gate AUROC & 0.34--0.54 & 0.23--0.67\\
+  \bottomrule
+\end{tabular}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.50\linewidth}\vspace{0pt}
+\textbf{Version 2 online test (6 paired episodes)}\\[1pt]
+\footnotesize\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lrrrr@{}}
+  \toprule
+  & \multicolumn{2}{c}{Cartpole} & \multicolumn{2}{c}{Reacher}\\
+  \cmidrule(lr){2-3}\cmidrule(l){4-5}
+  Method & Iter. & IQM [95\% CI] & Mean & IQM [95\% CI]\\
+  \midrule
+  Actor only & 0 & 495 [493, 497] & 613 & 672 [193, 970]\\
+  iCEM, 6 iter. & 6 & 541 [513, 571] & 626 & 696 [231, 950]\\
+  Rule gate & 3.96 & 541 [528, 574] & 634 & 705 [243, 953]\\
+  Rating gate & 2.94 & 520 [494, 540] & 637 & 713 [255, 943]\\
+  \bottomrule
+\end{tabular}\\[2pt]
+Iter.\ = mean iCEM iterations per step (cartpole). V1's two values are its two seeds.
+\end{minipage}
+
+\begin{itemize}
+  \item V2 learns reliably and reaches higher returns, predicts further ahead, and planning measurably helps (iCEM
+        +47 over the actor on cartpole). V2 used 3.5$\times$ more data and was not ahead at 60k steps, so we do not
+        claim faster learning.
+  \item The rule gate matches full iCEM with $\sim$4 instead of 6 iterations (121 vs.\ 140\,ms per step); rating gates
+        use $\sim$3 iterations but lose $\sim$20 return on cartpole. Gate predictions are at chance in both versions.
+        On reacher the IQM drops failed episodes (50--80 above the mean), but 6 episodes leave wide CIs.
+\end{itemize}
+
+\section{Related work}
+\textbf{PlaNet} (Hafner et al., ICML 2019): latent planning with CEM, our version 1.
+\textbf{DreamerV2/V3} (Hafner et al., ICLR 2021; arXiv 2301.04104): discrete-latent world models and actor-critic
+learning in imagination, the basis of version 2. \textbf{iCEM} (Pinneri et al., CoRL 2020): sample-efficient CEM with
+colored noise and elite reuse. \textbf{TD-MPC} (Hansen et al., ICML 2022): terminal value and policy proposals in the
+planner, both used here. \textbf{When to Refine} (Huang, arXiv 2611.24470, 2026): selective search from planner
+statistics; closest work, our planner-feature baseline. \textbf{rliable} (Agarwal et al., NeurIPS 2021): IQM and
+stratified bootstrap CIs for reliable RL evaluation.
+
+\section{Recent changes (results pending)}
+Implemented and tested on CPU; the Kaggle run is queued, so there are no results yet.
+\textbf{(1) FP16 mixed precision} for training and acting (autocast + loss scaling).
+\textbf{(2) Block-level iCEM:} the gate decides once per block of 10--20 steps and the actor acts in unplanned
+blocks, so iCEM runs only where it pays off and each label measures a larger effect.
+\textbf{(3) Resume} both runs from their checkpoints (compressed 1.6$\to$0.4\,GB) to 250k steps, then block-level labels
+and gates for $B=10,15,20$. \textbf{(4) Reliable metrics} (rliable): IQM, probability of improvement and performance
+profiles over up to 20 paired episodes, robust to reacher's bimodal returns.
+
+\end{document}

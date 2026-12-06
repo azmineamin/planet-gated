@@ -7,3 +7,15 @@ results/
 *.pt
 *.npz
 .ipynb_checkpoints/
+demo_2026-11-25/
+runs_kaggle/
+docs/progress_report/*.log
+docs/progress_report/*.aux
+docs/progress_report/*.out
+
+# LaTeX build files in any report folder
+docs/**/*.log
+docs/**/*.aux
+docs/**/*.out
+# local assistant notes (not part of the project)
+CLAUDE.md

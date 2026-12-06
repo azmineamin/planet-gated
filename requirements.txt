@@ -4,3 +4,6 @@ dm_control
 rliable
 pandas
 matplotlib
+scikit-learn
+scipy
+Pillow
