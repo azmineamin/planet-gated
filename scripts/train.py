@@ -162,9 +162,11 @@ def main():
         if "scalers" in ck:  # checkpoints written before the fp16 change have no scaler state
             scaler.load_state_dict(ck["scalers"]["model"])
             ac.actor_scaler.load_state_dict(ck["scalers"]["actor"]); ac.critic_scaler.load_state_dict(ck["scalers"]["critic"])
-        random.setstate(ck["py_rng"]); np.random.set_state(ck["np_rng"]); torch.set_rng_state(ck["torch_rng"])
+        # RNG states must be CPU ByteTensors; map_location=cuda above moved them to the GPU
+        random.setstate(ck["py_rng"]); np.random.set_state(ck["np_rng"])
+        torch.set_rng_state(ck["torch_rng"].cpu().to(torch.uint8))
         if ck["cuda_rng"] is not None and torch.cuda.is_available():
-            torch.cuda.set_rng_state_all(ck["cuda_rng"])
+            torch.cuda.set_rng_state_all([s.cpu().to(torch.uint8) for s in ck["cuda_rng"]])
         rng = np.random.default_rng(args.seed + 1000 * state["episode"])
         print(f"resumed at episode {state['episode']} ({buffer.num_steps} buffer steps), precision {args.precision}")
         del ck
